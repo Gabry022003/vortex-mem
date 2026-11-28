@@ -1,8 +1,4 @@
-/*
- * Memory Tracker
- * Maintains the internal state of all active allocations using a fast
- * mmap'd hash table. Calculates lifetimes and tracks sizes.
- */
+/* allocation table, quarantine, telemetry thread */
 #include "internal.h"
 #include <string.h>
 #include <stdlib.h>
@@ -17,6 +13,7 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
+#include <malloc.h>
 
 static VxTimelinePoint *timeline = NULL;
 static size_t timeline_count = 0;
@@ -31,6 +28,57 @@ static pthread_t telemetry_thread;
 #define SOCK_CLOEXEC 02000000
 #endif
 
+static pthread_mutex_t heap_lock = PTHREAD_MUTEX_INITIALIZER;
+static VxHeapStats heap_stats;
+static uint64_t heap_first_ms = 0;
+
+void vx_heap_sample(void)
+{
+    /* mallinfo2 takes the arena locks */
+    if (vx_emergency)
+        return;
+    size_t arena, freeb, keep, inuse;
+#if defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 33))
+    struct mallinfo2 mi = mallinfo2();
+    arena = mi.arena;
+    freeb = mi.fordblks;
+    keep = mi.keepcost;
+    inuse = mi.uordblks;
+#else
+    struct mallinfo mi = mallinfo(); /* wraps above 2 GiB */
+    arena = (unsigned)mi.arena;
+    freeb = (unsigned)mi.fordblks;
+    keep = (unsigned)mi.keepcost;
+    inuse = (unsigned)mi.uordblks;
+#endif
+    size_t trapped = freeb > keep ? freeb - keep : 0;
+    uint64_t now_ms = vx_now_ns() / 1000000;
+
+    pthread_mutex_lock(&heap_lock);
+    if (heap_first_ms == 0)
+        heap_first_ms = now_ms;
+    heap_stats.available = true;
+    heap_stats.samples++;
+    if (trapped > heap_stats.peak_trapped)
+    {
+        heap_stats.peak_trapped = trapped;
+        heap_stats.arena_at_peak = arena;
+        heap_stats.in_use_at_peak = inuse;
+        heap_stats.peak_time_ms = now_ms - heap_first_ms;
+    }
+    heap_stats.final_arena = arena;
+    heap_stats.final_free = freeb;
+    heap_stats.final_trapped = trapped;
+    pthread_mutex_unlock(&heap_lock);
+}
+
+void vx_heap_get_stats(VxHeapStats *out)
+{
+    pthread_mutex_lock(&heap_lock);
+    *out = heap_stats;
+    pthread_mutex_unlock(&heap_lock);
+}
+
 static atomic_bool telemetry_stop = false;
 static atomic_bool telemetry_running = false;
 
@@ -41,6 +89,8 @@ static void *telemetry_worker_thread(void *arg)
     char buf[128];
     uint64_t last_timeline_ms = 0;
     static uint64_t start_ms = 0;
+    uint64_t next_heap_ms = 0;
+    uint64_t heap_interval_ms = 250;
 
     while (!atomic_load(&telemetry_stop))
     {
@@ -89,6 +139,17 @@ static void *telemetry_worker_thread(void *arg)
             }
         }
 
+        if (now_ms >= next_heap_ms)
+        {
+            /* back off on huge heaps (~2% budget) */
+            uint64_t t0 = vx_now_ns();
+            vx_heap_sample();
+            uint64_t dt_ms = (vx_now_ns() - t0) / 1000000;
+            if (dt_ms * 50 > heap_interval_ms)
+                heap_interval_ms = dt_ms * 50;
+            next_heap_ms = now_ms + heap_interval_ms;
+        }
+
         if (atomic_load(&telemetry_stop))
             break;
 
@@ -101,12 +162,16 @@ static void *telemetry_worker_thread(void *arg)
             int caught_sig = 0;
             if (read(vx_sig_pipe[0], &caught_sig, sizeof(caught_sig)) > 0)
             {
-                vx_config.track_allocs = false;
+                atomic_store(&vx_config.track_allocs, false);
                 vx_in_hook = false;
-                if (caught_sig != SIGSEGV && caught_sig != SIGBUS && caught_sig != SIGABRT)
-                {
-                    vx_report_generate();
-                }
+                vx_report_generate();
+                /* re-raise so the exit status is the original signal (it is blocked here) */
+                signal(caught_sig, SIG_DFL);
+                sigset_t one;
+                sigemptyset(&one);
+                sigaddset(&one, caught_sig);
+                pthread_sigmask(SIG_UNBLOCK, &one, NULL);
+                raise(caught_sig);
                 _exit(128 + caught_sig);
             }
         }
@@ -138,7 +203,21 @@ void vx_telemetry_init(void)
     }
     atomic_store(&telemetry_stop, false);
     atomic_store(&telemetry_running, true);
-    pthread_create(&telemetry_thread, NULL, telemetry_worker_thread, NULL);
+
+    /* keep async signals off the telemetry thread; fault signals must stay unblocked */
+    sigset_t block, old;
+    sigfillset(&block);
+    sigdelset(&block, SIGSEGV);
+    sigdelset(&block, SIGBUS);
+    sigdelset(&block, SIGFPE);
+    sigdelset(&block, SIGILL);
+    sigdelset(&block, SIGTRAP);
+    sigdelset(&block, SIGSYS);
+    sigdelset(&block, SIGABRT);
+    pthread_sigmask(SIG_BLOCK, &block, &old);
+    if (pthread_create(&telemetry_thread, NULL, telemetry_worker_thread, NULL) != 0)
+        atomic_store(&telemetry_running, false);
+    pthread_sigmask(SIG_SETMASK, &old, NULL);
 }
 
 void vx_telemetry_cleanup(void)
@@ -202,6 +281,7 @@ typedef struct
 typedef struct
 {
     volatile char lock;
+    volatile char resize_lock;
     size_t capacity;
     size_t count;
     size_t occupied_count;
@@ -227,6 +307,7 @@ size_t vx_tracker_get_total_memory(void)
 static inline void spin_lock(volatile char *lock)
 {
     int spins = 0;
+    unsigned yields = 0;
     while (__atomic_test_and_set(lock, __ATOMIC_ACQUIRE))
     {
         if (++spins < 32)
@@ -239,6 +320,14 @@ static inline void spin_lock(volatile char *lock)
         {
             sched_yield();
             spins = 0;
+            /* emergency: holder probably crashed, go on without the lock after ~0.5s */
+            if (VX_UNLIKELY(vx_emergency) && ++yields > 5000)
+            {
+                struct timespec ts = {0, 100 * 1000};
+                nanosleep(&ts, NULL);
+                if (yields > 10000)
+                    return;
+            }
         }
     }
 }
@@ -303,6 +392,12 @@ static inline uint32_t hash_ptr(void *ptr)
     return (uint32_t)v;
 }
 
+/* low bits = stripe, don't reuse them for the slot (clustering) */
+static inline uint32_t slot_of(uint32_t hash, size_t cap)
+{
+    return (uint32_t)((hash / VX_STRIPE_COUNT) % cap);
+}
+
 void vx_tracker_init(size_t cap)
 {
     size_t stripe_cap = cap / VX_STRIPE_COUNT;
@@ -320,6 +415,7 @@ void vx_tracker_init(size_t cap)
             memset(stripes[i].records, 0, size);
 
         stripes[i].lock = 0;
+        stripes[i].resize_lock = 0;
         stripes[i].count = 0;
         stripes[i].occupied_count = 0;
         stripes[i].total_memory = 0;
@@ -333,6 +429,11 @@ void vx_tracker_init(size_t cap)
 
 static void resize_stripe_sync(uint32_t stripe)
 {
+    if (__atomic_test_and_set(&stripes[stripe].resize_lock, __ATOMIC_ACQUIRE) != 0)
+    {
+        return;
+    }
+
     size_t old_cap = stripes[stripe].capacity;
     size_t old_active = stripes[stripe].count;
     size_t new_cap = old_cap * 2;
@@ -347,13 +448,17 @@ static void resize_stripe_sync(uint32_t stripe)
     spin_lock(&stripes[stripe].lock);
 
     if (new_records == MAP_FAILED)
+    {
+        __atomic_clear(&stripes[stripe].resize_lock, __ATOMIC_RELEASE);
         return;
+    }
 
     if (stripes[stripe].capacity != old_cap)
     {
         spin_unlock(&stripes[stripe].lock);
         munmap(new_records, new_size);
         spin_lock(&stripes[stripe].lock);
+        __atomic_clear(&stripes[stripe].resize_lock, __ATOMIC_RELEASE);
         return;
     }
 
@@ -363,7 +468,7 @@ static void resize_stripe_sync(uint32_t stripe)
     {
         if (old_records[i].state == VX_STATE_ACTIVE)
         {
-            uint32_t idx = hash_ptr(old_records[i].ptr) % new_cap;
+            uint32_t idx = slot_of(hash_ptr(old_records[i].ptr), new_cap);
             while (new_records[idx].state != 0)
             {
                 idx = (idx + 1) % new_cap;
@@ -381,6 +486,7 @@ static void resize_stripe_sync(uint32_t stripe)
     spin_unlock(&stripes[stripe].lock);
     munmap(old_records, old_cap * sizeof(VxAllocRecord));
     spin_lock(&stripes[stripe].lock);
+    __atomic_clear(&stripes[stripe].resize_lock, __ATOMIC_RELEASE);
 }
 
 void vx_tracker_record(void *ptr, size_t size, uint32_t stack_id, bool has_redzone)
@@ -402,7 +508,7 @@ void vx_tracker_record(void *ptr, size_t size, uint32_t stack_id, bool has_redzo
         current_cap = stripes[stripe].capacity;
     }
 
-    uint32_t idx = hash % current_cap;
+    uint32_t idx = slot_of(hash, current_cap);
     uint32_t insert_idx = current_cap;
     uint32_t start_idx = idx;
 
@@ -460,6 +566,8 @@ void vx_tracker_record(void *ptr, size_t size, uint32_t stack_id, bool has_redzo
     stripes[stripe].records[insert_idx].timestamp_ns = vx_now_ns();
     stripes[stripe].records[insert_idx].state = VX_STATE_ACTIVE;
     stripes[stripe].records[insert_idx].has_redzone = has_redzone;
+    stripes[stripe].records[insert_idx].ignored = atomic_load_explicit(&vx_paused, memory_order_relaxed);
+    stripes[stripe].records[insert_idx].kind = vx_alloc_kind;
 
     VxStackEntry *entry = vx_stacktrace_get(stack_id);
     if (entry)
@@ -471,7 +579,7 @@ void vx_tracker_record(void *ptr, size_t size, uint32_t stack_id, bool has_redzo
     spin_unlock(&stripes[stripe].lock);
 }
 
-bool vx_tracker_remove(void *ptr, VxErrorType *out_err, size_t *out_size, uint32_t *out_stack_id, bool *out_has_redzone)
+bool vx_tracker_remove(void *ptr, VxErrorType *out_err, size_t *out_size, uint32_t *out_stack_id, bool *out_has_redzone, uint8_t *out_kind)
 {
     uint32_t hash = hash_ptr(ptr);
     uint32_t stripe = hash % VX_STRIPE_COUNT;
@@ -485,7 +593,7 @@ bool vx_tracker_remove(void *ptr, VxErrorType *out_err, size_t *out_size, uint32
     }
 
     uint32_t current_cap = stripes[stripe].capacity;
-    uint32_t idx = hash % current_cap;
+    uint32_t idx = slot_of(hash, current_cap);
     uint32_t start_idx = idx;
 
     while (stripes[stripe].records[idx].state != 0)
@@ -505,6 +613,8 @@ bool vx_tracker_remove(void *ptr, VxErrorType *out_err, size_t *out_size, uint32
                 *out_stack_id = stripes[stripe].records[idx].stack_id;
             if (out_has_redzone)
                 *out_has_redzone = stripes[stripe].records[idx].has_redzone;
+            if (out_kind)
+                *out_kind = stripes[stripe].records[idx].kind;
 
             VxRecentFreeRing *rf = &stripes[stripe].recent_frees;
             rf->ptrs[rf->head] = ptr;
@@ -569,7 +679,7 @@ size_t vx_tracker_get_size(void *ptr)
     }
 
     uint32_t current_cap = stripes[stripe].capacity;
-    uint32_t idx = hash % current_cap;
+    uint32_t idx = slot_of(hash, current_cap);
     uint32_t start_idx = idx;
 
     while (stripes[stripe].records[idx].state != 0)
@@ -602,7 +712,7 @@ void vx_tracker_get_leaks(VxAllocRecord **leaks_out, size_t *count_out)
         {
             for (size_t i = 0; i < stripes[s].capacity; i++)
             {
-                if (stripes[s].records[i].state == VX_STATE_ACTIVE)
+                if (stripes[s].records[i].state == VX_STATE_ACTIVE && !stripes[s].records[i].ignored)
                 {
                     leak_count++;
                 }
@@ -632,7 +742,7 @@ void vx_tracker_get_leaks(VxAllocRecord **leaks_out, size_t *count_out)
         {
             for (size_t i = 0; i < stripes[s].capacity; i++)
             {
-                if (stripes[s].records[i].state == VX_STATE_ACTIVE && j < leak_count)
+                if (stripes[s].records[i].state == VX_STATE_ACTIVE && !stripes[s].records[i].ignored && j < leak_count)
                 {
                     arr[j++] = stripes[s].records[i];
                 }
@@ -653,7 +763,14 @@ void vx_tracker_free_leaks(VxAllocRecord *leaks, size_t count)
     }
 }
 
-void vx_tracker_record_error(VxErrorType type, void *ptr, size_t size, uint32_t stack_id)
+void vx_tracker_record_error(VxErrorType type, void *ptr, size_t size, uint32_t stack_id, uint32_t alloc_stack_id)
+{
+    vx_tracker_record_error_ex(type, ptr, size, stack_id, alloc_stack_id, 0);
+}
+
+#define VX_MAX_ERRORS 100000
+
+void vx_tracker_record_error_ex(VxErrorType type, void *ptr, size_t size, uint32_t stack_id, uint32_t alloc_stack_id, uint32_t free_stack_id)
 {
     if (!errors)
         return;
@@ -661,7 +778,14 @@ void vx_tracker_record_error(VxErrorType type, void *ptr, size_t size, uint32_t 
     spin_lock(&error_lock_var);
     if (error_count >= error_capacity)
     {
+        if (error_capacity >= VX_MAX_ERRORS)
+        {
+            spin_unlock(&error_lock_var);
+            return;
+        }
         size_t new_cap = error_capacity * 2;
+        if (new_cap > VX_MAX_ERRORS)
+            new_cap = VX_MAX_ERRORS;
         VxError *new_errors = mmap(NULL, new_cap * sizeof(VxError), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (new_errors != MAP_FAILED)
         {
@@ -678,6 +802,8 @@ void vx_tracker_record_error(VxErrorType type, void *ptr, size_t size, uint32_t 
         errors[error_count].ptr = ptr;
         errors[error_count].size = size;
         errors[error_count].stack_id = stack_id;
+        errors[error_count].alloc_stack_id = alloc_stack_id;
+        errors[error_count].free_stack_id = free_stack_id;
         error_count++;
     }
     spin_unlock(&error_lock_var);
@@ -724,10 +850,7 @@ void vx_tracker_check_quarantine(void)
                 if (uaf)
                 {
                     e->uaf_detected = true;
-                    uint32_t stack_id = e->alloc_stack_id ? e->alloc_stack_id : e->free_stack_id;
-                    if (!stack_id)
-                        stack_id = vx_stacktrace_register();
-                    vx_tracker_record_error(VX_ERR_USE_AFTER_FREE, e->user_ptr, e->size, stack_id);
+                    vx_tracker_record_error_ex(VX_ERR_USE_AFTER_FREE, e->user_ptr, e->size, 0, e->alloc_stack_id, e->free_stack_id);
                 }
             }
             idx = (idx + 1) % QUARANTINE_CAPACITY;
@@ -748,7 +871,7 @@ void vx_tracker_check_active_redzones(void)
         {
             for (size_t i = 0; i < stripes[s].capacity; i++)
             {
-                if (stripes[s].records[i].state == VX_STATE_ACTIVE && stripes[s].records[i].has_redzone)
+                if (stripes[s].records[i].state == VX_STATE_ACTIVE && stripes[s].records[i].has_redzone && !stripes[s].records[i].ignored)
                 {
                     void *user_ptr = stripes[s].records[i].ptr;
                     size_t alloc_size = stripes[s].records[i].size;
@@ -757,9 +880,9 @@ void vx_tracker_check_active_redzones(void)
                     bool back_ok = vx_check_redzone((char *)user_ptr + alloc_size, VX_RED_ZONE_SIZE);
                     if (!front_ok || !back_ok)
                     {
-                        uint32_t stack_id = stripes[s].records[i].stack_id;
+                        uint32_t alloc_stack = stripes[s].records[i].stack_id;
                         VxErrorType err_type = (!front_ok) ? VX_ERR_UNDERFLOW : VX_ERR_OVERFLOW;
-                        vx_tracker_record_error(err_type, user_ptr, alloc_size, stack_id);
+                        vx_tracker_record_error(err_type, user_ptr, alloc_size, 0, alloc_stack);
                     }
                 }
             }
@@ -822,10 +945,7 @@ void vx_tracker_quarantine_free(void *real_ptr, void *user_ptr, size_t size, uin
             }
             if (uaf)
             {
-                uint32_t stack_id = old.alloc_stack_id ? old.alloc_stack_id : old.free_stack_id;
-                if (!stack_id)
-                    stack_id = vx_stacktrace_register();
-                vx_tracker_record_error(VX_ERR_USE_AFTER_FREE, old.user_ptr, old.size, stack_id);
+                vx_tracker_record_error_ex(VX_ERR_USE_AFTER_FREE, old.user_ptr, old.size, 0, old.alloc_stack_id, old.free_stack_id);
             }
         }
         to_free[to_free_count++] = old.real_ptr;

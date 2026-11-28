@@ -1,0 +1,10 @@
+# Vortex Memory Profiler - Suppression Rules (.vortexignore)
+# Any leak or error callstack containing one of these patterns will be suppressed.
+# Lines starting with '#' and blank lines are ignored.
+#
+# glibc's stdio buffer (_IO_file_doallocate) is always ignored by Vortex: no rule needed.
+# Do not suppress fopen()/__fopen_internal: a FILE that is never fclose()d is a real leak.
+
+# Third-party driver or dynamic linker one-time setup (uncomment as needed):
+# libnvidia-glcore
+# dbus_threads_init

@@ -2,9 +2,31 @@
 set -e
 
 DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )" && pwd )"
-LIB="$DIR/bin/libvortex.so"
 
-VERSION="1.0.0"
+VERSION="1.3.0"
+
+# git checkout or installed layout
+if [ -f "$DIR/bin/libvortex.so" ]; then
+    LIB="$DIR/bin/libvortex.so"
+    SERVER_BIN="$DIR/bin/vortex_server"
+    DIST_DIR="$DIR/frontend/dist"
+elif [ -f "$DIR/../lib/libvortex.so" ]; then
+    LIB="$DIR/../lib/libvortex.so"
+    SERVER_BIN="$DIR/vortex_server"
+    DIST_DIR="$DIR/../share/vortex/frontend_dist"
+elif [ -f "/usr/local/lib/libvortex.so" ]; then
+    LIB="/usr/local/lib/libvortex.so"
+    SERVER_BIN="/usr/local/bin/vortex_server"
+    DIST_DIR="/usr/local/share/vortex/frontend_dist"
+elif [ -f "/usr/lib/libvortex.so" ]; then
+    LIB="/usr/lib/libvortex.so"
+    SERVER_BIN="/usr/bin/vortex_server"
+    DIST_DIR="/usr/share/vortex/frontend_dist"
+else
+    LIB="$DIR/bin/libvortex.so"
+    SERVER_BIN="$DIR/bin/vortex_server"
+    DIST_DIR="$DIR/frontend/dist"
+fi
 
 show_help() {
     echo "Vortex Memory Profiler v$VERSION"
@@ -16,6 +38,15 @@ show_help() {
     echo "Options:"
     echo "  --ci, --headless      Run without launching telemetry server or web dashboard"
     echo "  --heavy               Enable Redzones (overflow/underflow) and Poisoned Quarantine (UAF)"
+    echo "  --sample <N>          Capture a call stack for 1 allocation out of N (default: 1 = all)."
+    echo "                        Much lower overhead; leak counts/bytes stay exact."
+    echo "  --guard <N>           Guard pages for 1 allocation out of N (1 = every one, up to 1024 live blocks):"
+    echo "                        overflow/use-after-free (reads too) caught at the exact instruction."
+    echo "  --guard-exact         With --guard: exact end-of-block detection (natural alignment instead of 16 bytes)"
+    echo "  --no-symbols          Skip addr2line (frames shown as module+offset): fastest exit"
+    echo "  --no-fail             In --ci mode, do not exit with 1 when leaks/errors are found"
+    echo "  --sarif [file]        Generate standard SARIF v2.1.0 report for GitHub Code Scanning / IDEs"
+    echo "  --suppress <file>     Path to suppression rules file (default: .vortexignore if present)"
     echo "  -p, --port <port>     Set HTTP dashboard port (default: 8000)"
     echo "  --udp-port <port>     Set internal UDP telemetry port (default: 8001)"
     echo "  -h, --help            Show this help message"
@@ -26,6 +57,12 @@ show_help() {
     echo "  VORTEX_STACK_DEPTH    Max stack frames to capture (default: 16, max: 32)"
     echo "  VORTEX_RED_ZONES      1 to enable canary redzones"
     echo "  VORTEX_QUARANTINE     1 to enable deferred quarantine with memory poisoning"
+    echo "  VORTEX_SAMPLE         Same as --sample"
+    echo "  VORTEX_GUARD          Same as --guard (VORTEX_GUARD_SLOTS: max live guarded blocks, default 1024)"
+    echo "  VORTEX_GUARD_EXACT    1 = same as --guard-exact"
+    echo "  VORTEX_SYMBOLIZE      0 to skip addr2line (same as --no-symbols)"
+    echo "  VORTEX_SYMBOL_TIMEOUT_MS  Max time spent resolving symbols at exit (default: 30000)"
+    echo "  VORTEX_CORS_ORIGIN    Allow one cross-origin dashboard (default: none)"
 }
 
 if [ "$1" = "-h" ] || [ "$1" = "--help" ] || [ "$1" = "help" ]; then
@@ -47,6 +84,7 @@ fi
 shift
 
 HEADLESS=0
+FAIL_ON_ISSUES=1
 HTTP_PORT="${VORTEX_HTTP_PORT:-8000}"
 UDP_PORT="${VORTEX_UDP_PORT:-8001}"
 
@@ -60,6 +98,39 @@ while [ $# -gt 0 ]; do
             export VORTEX_RED_ZONES=1
             export VORTEX_QUARANTINE=1
             shift
+            ;;
+        --sample)
+            export VORTEX_SAMPLE="$2"
+            shift 2
+            ;;
+        --guard)
+            export VORTEX_GUARD="$2"
+            shift 2
+            ;;
+        --guard-exact)
+            export VORTEX_GUARD_EXACT=1
+            shift
+            ;;
+        --no-symbols)
+            export VORTEX_SYMBOLIZE=0
+            shift
+            ;;
+        --no-fail)
+            FAIL_ON_ISSUES=0
+            shift
+            ;;
+        --sarif)
+            if [ -n "$2" ] && [ "${2:0:1}" != "-" ]; then
+                export VORTEX_SARIF="$2"
+                shift 2
+            else
+                export VORTEX_SARIF="vortex_report.sarif"
+                shift
+            fi
+            ;;
+        --suppress)
+            export VORTEX_SUPPRESS="$2"
+            shift 2
             ;;
         --port|-p)
             HTTP_PORT="$2"
@@ -86,10 +157,30 @@ if [ ! -f "$LIB" ]; then
     exit 1
 fi
 
-REPORT_FILE="${VORTEX_OUTPUT:-$DIR/vortex_report.json}"
+# report in cwd ($DIR may be /usr/local/bin)
+REPORT_FILE="${VORTEX_OUTPUT:-$PWD/vortex_report.json}"
+case "$REPORT_FILE" in
+    /*) ;;
+    *) REPORT_FILE="$PWD/$REPORT_FILE" ;;
+esac
 
-if [ "$HEADLESS" -ne 1 ] && [ ! -d "$DIR/frontend/dist" ]; then
-    echo "Notice: Frontend build not found at $DIR/frontend/dist."
+# don't let the CI gate read a stale report
+rm -f "$REPORT_FILE"
+if [ -n "${VORTEX_SARIF:-}" ]; then
+    rm -f "$VORTEX_SARIF"
+fi
+
+# leaks + errors from the summary, -1 if unreadable
+count_issues() {
+    awk 'BEGIN { l = -1; e = -1 }
+         l < 0 && /^    "leaks": [0-9]+/  { s = $0; gsub(/[^0-9]/, "", s); l = s + 0 }
+         e < 0 && /^    "errors": [0-9]+/ { s = $0; gsub(/[^0-9]/, "", s); e = s + 0 }
+         l >= 0 && e >= 0 { exit }
+         END { if (l < 0 || e < 0) print -1; else print l + e }' "$1"
+}
+
+if [ "$HEADLESS" -ne 1 ] && [ ! -d "$DIST_DIR" ]; then
+    echo "Notice: Frontend build not found at $DIST_DIR."
     echo "Falling back to Headless mode. (To enable web UI: cd frontend && npm install && npm run build)"
     HEADLESS=1
 fi
@@ -103,19 +194,34 @@ if [ "$HEADLESS" -eq 1 ]; then
 
     if [ -f "$REPORT_FILE" ]; then
         echo "Report generated: $REPORT_FILE"
+        # CI gate (--no-fail disables it)
+        if [ "$TARGET_EXIT_CODE" -eq 0 ] && [ "$FAIL_ON_ISSUES" -eq 1 ]; then
+            ISSUES=$(count_issues "$REPORT_FILE")
+            if [ "$ISSUES" -lt 0 ]; then
+                echo "Vortex: the report summary could not be read -> exit code 1"
+                exit 1
+            fi
+            if [ "$ISSUES" -gt 0 ]; then
+                echo "Vortex: $ISSUES issue(s) found (leaks + memory errors) -> exit code 1"
+                exit 1
+            fi
+        fi
     else
         echo "Failed to generate report."
+        if [ "$TARGET_EXIT_CODE" -eq 0 ] && [ "$FAIL_ON_ISSUES" -eq 1 ]; then
+            exit 1
+        fi
     fi
     exit $TARGET_EXIT_CODE
 fi
 
-if [ ! -f "$DIR/bin/vortex_server" ]; then
-    echo "Vortex C-Server not found. Please run 'make' first."
+if [ ! -f "$SERVER_BIN" ]; then
+    echo "Vortex C-Server not found at $SERVER_BIN. Please run 'make' first."
     exit 1
 fi
 
 echo "Starting Live Telemetry C-Server on port $HTTP_PORT..."
-"$DIR/bin/vortex_server" "$DIR/frontend/dist" --port "$HTTP_PORT" --udp-port "$UDP_PORT" &
+"$SERVER_BIN" "$DIST_DIR" --port "$HTTP_PORT" --udp-port "$UDP_PORT" &
 SERVER_PID=$!
 
 trap "kill $SERVER_PID 2>/dev/null || true" EXIT
@@ -150,8 +256,14 @@ set -e
 
 if [ -f "$REPORT_FILE" ]; then
     echo "Report generated: $REPORT_FILE"
-    if [ -d "$DIR/frontend/dist" ] && [ "$REPORT_FILE" != "$DIR/frontend/dist/vortex_report.json" ]; then
-        cp "$REPORT_FILE" "$DIR/frontend/dist/vortex_report.json" 2>/dev/null || true
+    if [ -d "$DIST_DIR" ] && [ "$REPORT_FILE" != "$DIST_DIR/vortex_report.json" ]; then
+        cp "$REPORT_FILE" "$DIST_DIR/vortex_report.json" 2>/dev/null || true
+    fi
+    if [ -n "$VORTEX_SARIF" ] && [ -f "$VORTEX_SARIF" ]; then
+        echo "SARIF report generated: $VORTEX_SARIF"
+        if [ -d "$DIST_DIR" ]; then
+            cp "$VORTEX_SARIF" "$DIST_DIR/$(basename "$VORTEX_SARIF")" 2>/dev/null || true
+        fi
     fi
     
     echo "Resolving symbols..."

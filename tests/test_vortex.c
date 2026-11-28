@@ -1,8 +1,4 @@
-/*
- * Vortex General Test
- * Simulates high memory churn and spikes to test the Live Telemetry features
- * and stability of the Vortex profiler under load.
- */
+/* churn and spikes for the live telemetry */
 #include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
@@ -50,6 +46,8 @@ void simulate_top_allocators()
     {
         void *p1 = malloc(1024 * 2048);
         void *p2 = calloc(1, 1024 * 1024);
+        (void)p1; /* intentionally leaked: they are the "top allocators" */
+        (void)p2;
     }
 }
 

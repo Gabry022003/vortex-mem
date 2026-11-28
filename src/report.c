@@ -1,8 +1,4 @@
-/*
- * JSON Report Generator
- * Serializes all memory tracking data, callsite stats, timeline,
- * and smart analysis results into a structured JSON file.
- */
+/* JSON / SARIF report */
 #include "internal.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -10,6 +6,8 @@
 #include <dlfcn.h>
 #include <sys/resource.h>
 #include <locale.h>
+#include <unistd.h>
+#include <fcntl.h>
 
 static const char *error_type_str(VxErrorType type)
 {
@@ -27,6 +25,18 @@ static const char *error_type_str(VxErrorType type)
         return "Use-After-Free (Quarantine)";
     case VX_ERR_INVALID_FREE:
         return "Invalid Free";
+    case VX_ERR_GUARD_OVERFLOW:
+        return "Heap Overflow (Guard Page, at access)";
+    case VX_ERR_GUARD_UNDERFLOW:
+        return "Heap Underflow (Guard Page, at access)";
+    case VX_ERR_GUARD_UAF_READ:
+        return "Use-After-Free Read (Guard Page, at access)";
+    case VX_ERR_GUARD_UAF_WRITE:
+        return "Use-After-Free Write (Guard Page, at access)";
+    case VX_ERR_GUARD_UAF:
+        return "Use-After-Free (Guard Page, at access)";
+    case VX_ERR_MISMATCHED_FREE:
+        return "Mismatched Free (malloc/new/new[] vs free/delete/delete[])";
     default:
         return "Unknown";
     }
@@ -191,6 +201,238 @@ static void clear_report_sym_cache(void)
     }
 }
 
+#define MAX_SUPPRESSIONS 128
+static char *suppressions[MAX_SUPPRESSIONS];
+static size_t num_suppressions = 0;
+
+static void load_suppressions(const char *path)
+{
+    num_suppressions = 0;
+    if (!path || !*path)
+        return;
+    FILE *sf = fopen(path, "r");
+    if (!sf)
+        return;
+    char line[512];
+    while (fgets(line, sizeof(line), sf) && num_suppressions < MAX_SUPPRESSIONS)
+    {
+        char *p = line;
+        while (*p == ' ' || *p == '\t')
+            p++;
+        char *end = p + strlen(p) - 1;
+        while (end >= p && (*end == '\r' || *end == '\n' || *end == ' ' || *end == '\t'))
+            *end-- = '\0';
+        if (*p == '\0' || *p == '#')
+            continue;
+        suppressions[num_suppressions] = real_malloc(strlen(p) + 1);
+        if (suppressions[num_suppressions])
+        {
+            strcpy(suppressions[num_suppressions], p);
+            num_suppressions++;
+        }
+    }
+    fclose(sf);
+}
+
+static bool is_suppressed(const char *syms)
+{
+    if (!syms)
+        return false;
+    for (size_t i = 0; i < num_suppressions; i++)
+    {
+        if (strstr(syms, suppressions[i]))
+            return true;
+    }
+    return false;
+}
+
+static void free_suppressions(void)
+{
+    for (size_t i = 0; i < num_suppressions; i++)
+    {
+        if (suppressions[i])
+            real_free(suppressions[i]);
+    }
+    num_suppressions = 0;
+}
+
+static void extract_file_line(const char *stack, char *out_file, size_t file_cap, int *out_line)
+{
+    *out_file = '\0';
+    *out_line = 1;
+    if (!stack)
+        return;
+    const char *at = strstr(stack, "    at ");
+    if (!at)
+        at = strstr(stack, "at ");
+    if (!at)
+        return;
+    at += (at[0] == ' ' ? 7 : 3);
+    const char *colon = strchr(at, ':');
+    if (!colon)
+        return;
+    size_t flen = (size_t)(colon - at);
+    if (flen >= file_cap)
+        flen = file_cap - 1;
+    strncpy(out_file, at, flen);
+    out_file[flen] = '\0';
+    *out_line = atoi(colon + 1);
+    if (*out_line <= 0)
+        *out_line = 1;
+}
+
+/* write to <path>.tmp.<pid>, then rename */
+static FILE *open_report_tmp(const char *path, char *tmp, size_t tmp_cap)
+{
+    snprintf(tmp, tmp_cap, "%s.tmp.%d", path, (int)getpid());
+    /* O_EXCL|O_NOFOLLOW: no planted symlinks in shared dirs */
+    unlink(tmp);
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
+    if (fd < 0)
+        return NULL;
+    FILE *f = fdopen(fd, "w");
+    if (!f)
+        close(fd);
+    return f;
+}
+
+static bool commit_report(FILE *f, const char *tmp, const char *path)
+{
+    bool ok = !ferror(f);
+    if (fclose(f) != 0)
+        ok = false;
+    if (ok && rename(tmp, path) == 0)
+        return true;
+    unlink(tmp);
+    return false;
+}
+
+static void generate_sarif_report(const char *sarif_file,
+                                  VxAllocRecord *leaks, size_t leak_count,
+                                  VxError *errors, size_t error_count)
+{
+    char sarif_tmp[600];
+    FILE *sf = open_report_tmp(sarif_file, sarif_tmp, sizeof(sarif_tmp));
+    if (!sf)
+    {
+        fprintf(stderr, "Vortex: Failed to open %s for writing\n", sarif_file);
+        return;
+    }
+
+    fprintf(sf, "{\n");
+    fprintf(sf, "  \"$schema\": \"https://raw.githubusercontent.com/oasis-tcs/sarif-spec/master/Schemata/sarif-schema-2.1.0.json\",\n");
+    fprintf(sf, "  \"version\": \"2.1.0\",\n");
+    fprintf(sf, "  \"runs\": [\n");
+    fprintf(sf, "    {\n");
+    fprintf(sf, "      \"tool\": {\n");
+    fprintf(sf, "        \"driver\": {\n");
+    fprintf(sf, "          \"name\": \"Vortex Memory Profiler\",\n");
+    fprintf(sf, "          \"version\": \"%s\",\n", VORTEX_VERSION);
+    fprintf(sf, "          \"informationUri\": \"https://gabry022003.github.io/vortex-mem/\",\n");
+    fprintf(sf, "          \"rules\": [\n");
+    fprintf(sf, "            {\"id\": \"VORTEX001\", \"name\": \"MemoryLeak\", \"shortDescription\": {\"text\": \"Memory leak detected\"}, \"defaultConfiguration\": {\"level\": \"warning\"}},\n");
+    fprintf(sf, "            {\"id\": \"VORTEX002\", \"name\": \"BufferOverflow\", \"shortDescription\": {\"text\": \"Heap buffer overflow detected\"}, \"defaultConfiguration\": {\"level\": \"error\"}},\n");
+    fprintf(sf, "            {\"id\": \"VORTEX003\", \"name\": \"BufferUnderflow\", \"shortDescription\": {\"text\": \"Heap buffer underflow detected\"}, \"defaultConfiguration\": {\"level\": \"error\"}},\n");
+    fprintf(sf, "            {\"id\": \"VORTEX004\", \"name\": \"UseAfterFree\", \"shortDescription\": {\"text\": \"Use-after-free detected\"}, \"defaultConfiguration\": {\"level\": \"error\"}},\n");
+    fprintf(sf, "            {\"id\": \"VORTEX005\", \"name\": \"DoubleFree\", \"shortDescription\": {\"text\": \"Double free detected\"}, \"defaultConfiguration\": {\"level\": \"error\"}},\n");
+    fprintf(sf, "            {\"id\": \"VORTEX006\", \"name\": \"InvalidFree\", \"shortDescription\": {\"text\": \"Invalid or unallocated free detected\"}, \"defaultConfiguration\": {\"level\": \"error\"}},\n");
+    fprintf(sf, "            {\"id\": \"VORTEX007\", \"name\": \"MismatchedFree\", \"shortDescription\": {\"text\": \"Memory released with a function that does not match its allocation (malloc/new/new[] vs free/delete/delete[])\"}, \"defaultConfiguration\": {\"level\": \"error\"}}\n");
+    fprintf(sf, "          ]\n");
+    fprintf(sf, "        }\n");
+    fprintf(sf, "      },\n");
+    fprintf(sf, "      \"results\": [\n");
+
+    bool first_res = true;
+
+    for (size_t i = 0; i < leak_count; i++)
+    {
+        const char *syms = get_report_escaped_syms(leaks[i].stack_id);
+        char file[256] = "unknown";
+        int line = 1;
+        extract_file_line(syms, file, sizeof(file), &line);
+
+        if (!first_res)
+            fprintf(sf, ",\n");
+        first_res = false;
+
+        fprintf(sf, "        {\n");
+        fprintf(sf, "          \"ruleId\": \"VORTEX001\",\n");
+        fprintf(sf, "          \"level\": \"warning\",\n");
+        fprintf(sf, "          \"message\": {\"text\": \"Memory leak of %zu bytes at address %p\"},\n", leaks[i].size, leaks[i].ptr);
+        fprintf(sf, "          \"locations\": [{\n");
+        fprintf(sf, "            \"physicalLocation\": {\n");
+        fprintf(sf, "              \"artifactLocation\": {\"uri\": \"%s\"},\n", file);
+        fprintf(sf, "              \"region\": {\"startLine\": %d}\n", line);
+        fprintf(sf, "            }\n");
+        fprintf(sf, "          }]\n");
+        fprintf(sf, "        }");
+    }
+
+    for (size_t i = 0; i < error_count; i++)
+    {
+        const char *detect_syms = get_report_escaped_syms(errors[i].stack_id);
+        const char *alloc_syms = get_report_escaped_syms(errors[i].alloc_stack_id);
+        /* mismatch: point at the free site */
+        const char *syms = (errors[i].type == VX_ERR_MISMATCHED_FREE && detect_syms) ? detect_syms : (alloc_syms ? alloc_syms : detect_syms);
+        char file[256] = "unknown";
+        int line = 1;
+        extract_file_line(syms, file, sizeof(file), &line);
+
+        const char *rule = "VORTEX006";
+        switch (errors[i].type)
+        {
+        case VX_ERR_OVERFLOW:
+        case VX_ERR_GUARD_OVERFLOW:
+            rule = "VORTEX002";
+            break;
+        case VX_ERR_UNDERFLOW:
+        case VX_ERR_GUARD_UNDERFLOW:
+            rule = "VORTEX003";
+            break;
+        case VX_ERR_USE_AFTER_FREE:
+        case VX_ERR_GUARD_UAF_READ:
+        case VX_ERR_GUARD_UAF_WRITE:
+        case VX_ERR_GUARD_UAF:
+            rule = "VORTEX004";
+            break;
+        case VX_ERR_DOUBLE_FREE:
+            rule = "VORTEX005";
+            break;
+        case VX_ERR_MISMATCHED_FREE:
+            rule = "VORTEX007";
+            break;
+        default:
+            rule = "VORTEX006";
+            break;
+        }
+
+        if (!first_res)
+            fprintf(sf, ",\n");
+        first_res = false;
+
+        fprintf(sf, "        {\n");
+        fprintf(sf, "          \"ruleId\": \"%s\",\n", rule);
+        fprintf(sf, "          \"level\": \"error\",\n");
+        fprintf(sf, "          \"message\": {\"text\": \"%s (%zu bytes) at address %p\"},\n", error_type_str(errors[i].type), errors[i].size, errors[i].ptr);
+        fprintf(sf, "          \"locations\": [{\n");
+        fprintf(sf, "            \"physicalLocation\": {\n");
+        fprintf(sf, "              \"artifactLocation\": {\"uri\": \"%s\"},\n", file);
+        fprintf(sf, "              \"region\": {\"startLine\": %d}\n", line);
+        fprintf(sf, "            }\n");
+        fprintf(sf, "          }]\n");
+        fprintf(sf, "        }");
+    }
+
+    fprintf(sf, "\n      ]\n");
+    fprintf(sf, "    }\n");
+    fprintf(sf, "  ]\n");
+    fprintf(sf, "}\n");
+    if (!commit_report(sf, sarif_tmp, sarif_file))
+        fprintf(stderr, "Vortex: Failed to write %s\n", sarif_file);
+    else if (vx_config.verbose)
+        fprintf(stderr, "SARIF report saved to: %s\n", sarif_file);
+}
+
 void vx_report_generate(void)
 {
     locale_t c_locale = newlocale(LC_ALL_MASK, "C", (locale_t)0);
@@ -200,7 +442,11 @@ void vx_report_generate(void)
         prev_locale = uselocale(c_locale);
     }
 
-    vx_telemetry_cleanup();
+    if (vx_crash_signal)
+    {
+        vx_telemetry_cleanup();
+    }
+    vx_heap_sample();
     vx_analyzer_run();
 
     VxAllocRecord *leaks = NULL;
@@ -211,16 +457,74 @@ void vx_report_generate(void)
     size_t error_count = 0;
     vx_tracker_get_errors(&errors, &error_count);
 
+    uint32_t crash_stack_id = 0;
+    if (vx_crash_signal)
+        crash_stack_id = vx_stacktrace_register_frames(vx_crash_frames, vx_crash_depth);
+
+    if (vx_config.verbose && vx_config.symbolize)
+        fprintf(stderr, "[Vortex] Resolving symbols...\n");
+    vx_stacktrace_prefetch_symbols();
+
+    load_suppressions(vx_config.suppress_file);
+
+    size_t leak_map_count = leak_count;
+    size_t ignored_leaks = 0;
+    {
+        size_t kept = 0;
+        for (size_t i = 0; i < leak_count; i++)
+        {
+            const char *syms = get_report_escaped_syms(leaks[i].stack_id);
+            if (syms && strstr(syms, "_IO_file_doallocate"))
+                continue; /* glibc stdio buffer */
+            if (syms && is_suppressed(syms))
+            {
+                ignored_leaks++;
+                continue;
+            }
+            leaks[kept++] = leaks[i];
+        }
+        leak_count = kept;
+    }
+
+    {
+        size_t kept_err = 0;
+        for (size_t i = 0; i < error_count; i++)
+        {
+            const char *syms = get_report_escaped_syms(errors[i].alloc_stack_id);
+            if (!syms)
+                syms = get_report_escaped_syms(errors[i].stack_id);
+            if (syms && is_suppressed(syms))
+                continue;
+            errors[kept_err++] = errors[i];
+        }
+        error_count = kept_err;
+    }
+
     size_t total_leak_bytes = 0;
     for (size_t i = 0; i < leak_count; i++)
     {
         total_leak_bytes += leaks[i].size;
     }
 
+    /* after a crash live blocks are not leaks */
+    size_t live_at_crash = 0, live_at_crash_bytes = 0;
+    if (vx_crash_signal)
+    {
+        live_at_crash = leak_count;
+        live_at_crash_bytes = total_leak_bytes;
+        leak_count = 0;
+        total_leak_bytes = 0;
+    }
+
     const char *out_file = vx_config.output_file;
 
     fprintf(stderr, "\n--- Vortex Memory Report ---\n");
-    if (leak_count > 0)
+    if (vx_crash_signal)
+    {
+        fprintf(stderr, "[!] The program crashed (%s at address 0x%lx); %zu blocks (%zu bytes) were live at that point\n",
+                vx_crash_signal_name(vx_crash_signal), (unsigned long)(uintptr_t)vx_crash_address, live_at_crash, live_at_crash_bytes);
+    }
+    else if (leak_count > 0)
     {
         fprintf(stderr, "[!] %zu leaks detected (%zu bytes)\n", leak_count, total_leak_bytes);
     }
@@ -238,14 +542,13 @@ void vx_report_generate(void)
         fprintf(stderr, "[*] No memory errors detected.\n");
     }
 
-    fprintf(stderr, "Report saved to: %s\n", out_file);
-    fprintf(stderr, "----------------------------\n\n");
-
-    FILE *f = fopen(out_file, "w");
+    char out_tmp[600];
+    FILE *f = open_report_tmp(out_file, out_tmp, sizeof(out_tmp));
     if (!f)
     {
         fprintf(stderr, "Vortex: Failed to open %s for writing\n", out_file);
-        vx_tracker_free_leaks(leaks, leak_count);
+        fprintf(stderr, "----------------------------\n\n");
+        vx_tracker_free_leaks(leaks, leak_map_count);
         if (c_locale != (locale_t)0)
         {
             if (prev_locale != (locale_t)0)
@@ -264,6 +567,44 @@ void vx_report_generate(void)
     fprintf(f, "    \"leaks\": %zu,\n", leak_count);
     fprintf(f, "    \"leaked_bytes\": %zu,\n", total_leak_bytes);
     fprintf(f, "    \"errors\": %zu,\n", error_count);
+    fprintf(f, "    \"ignored_leaks\": %zu,\n", ignored_leaks);
+    VxHeapStats heap;
+    vx_heap_get_stats(&heap);
+    fprintf(f, "    \"heap\": {\n");
+    fprintf(f, "      \"available\": %s,\n", heap.available ? "true" : "false");
+    fprintf(f, "      \"samples\": %zu,\n", heap.samples);
+    fprintf(f, "      \"peak_trapped_free_bytes\": %zu,\n", heap.peak_trapped);
+    fprintf(f, "      \"arena_bytes_at_peak\": %zu,\n", heap.arena_at_peak);
+    fprintf(f, "      \"in_use_bytes_at_peak\": %zu,\n", heap.in_use_at_peak);
+    fprintf(f, "      \"trapped_ratio_at_peak\": %.3f,\n", heap.arena_at_peak ? (double)heap.peak_trapped / (double)heap.arena_at_peak : 0.0);
+    fprintf(f, "      \"peak_time_ms\": %llu,\n", (unsigned long long)heap.peak_time_ms);
+    fprintf(f, "      \"final\": { \"arena_bytes\": %zu, \"free_bytes\": %zu, \"trapped_bytes\": %zu }\n", heap.final_arena, heap.final_free, heap.final_trapped);
+    fprintf(f, "    },\n");
+    fprintf(f, "    \"guard\": {\n");
+    fprintf(f, "      \"rate\": %zu,\n", vx_config.guard_rate);
+    fprintf(f, "      \"slots\": %zu,\n", vx_guard_stat_slots());
+    fprintf(f, "      \"guarded_allocations\": %zu,\n", vx_guard_stat_guarded());
+    fprintf(f, "      \"faults\": %zu\n", vx_guard_stat_faults());
+    fprintf(f, "    },\n");
+    if (vx_crash_signal)
+    {
+        const char *crash_syms = get_report_escaped_syms(crash_stack_id);
+        fprintf(f, "    \"crash\": {\n");
+        fprintf(f, "      \"signal\": %d,\n", vx_crash_signal);
+        fprintf(f, "      \"name\": \"%s\",\n", vx_crash_signal_name(vx_crash_signal));
+        fprintf(f, "      \"address\": \"0x%lx\",\n", (unsigned long)(uintptr_t)vx_crash_address);
+        fprintf(f, "      \"live_blocks\": %zu,\n", live_at_crash);
+        fprintf(f, "      \"live_bytes\": %zu,\n", live_at_crash_bytes);
+        if (crash_syms)
+            fprintf(f, "      \"stacktrace\": \"%s\"\n", crash_syms);
+        else
+            fprintf(f, "      \"stacktrace\": null\n");
+        fprintf(f, "    },\n");
+    }
+    fprintf(f, "    \"sampling\": {\n");
+    fprintf(f, "      \"rate\": %zu,\n", vx_config.sample_rate);
+    fprintf(f, "      \"unsampled_allocations\": %zu\n", vx_stacktrace_unsampled_count());
+    fprintf(f, "    },\n");
     fprintf(f, "    \"page_faults\": {\n");
     fprintf(f, "      \"minor\": %ld,\n", usage.ru_minflt);
     fprintf(f, "      \"major\": %ld\n", usage.ru_majflt);
@@ -313,15 +654,22 @@ void vx_report_generate(void)
         fprintf(f, "      \"address\": \"%p\",\n", errors[i].ptr);
         fprintf(f, "      \"size\": %zu,\n", errors[i].size);
 
-        const char *escaped_syms = get_report_escaped_syms(errors[i].stack_id);
-        if (escaped_syms)
-        {
-            fprintf(f, "      \"stacktrace\": \"%s\"\n", escaped_syms);
-        }
+        const char *detect_syms = get_report_escaped_syms(errors[i].stack_id);
+        const char *alloc_syms = get_report_escaped_syms(errors[i].alloc_stack_id);
+        const char *primary = detect_syms ? detect_syms : alloc_syms;
+        if (primary)
+            fprintf(f, "      \"stacktrace\": \"%s\",\n", primary);
         else
-        {
-            fprintf(f, "      \"stacktrace\": null\n");
-        }
+            fprintf(f, "      \"stacktrace\": null,\n");
+        const char *free_syms = get_report_escaped_syms(errors[i].free_stack_id);
+        if (free_syms)
+            fprintf(f, "      \"free_stacktrace\": \"%s\",\n", free_syms);
+        else
+            fprintf(f, "      \"free_stacktrace\": null,\n");
+        if (alloc_syms)
+            fprintf(f, "      \"alloc_stacktrace\": \"%s\"\n", alloc_syms);
+        else
+            fprintf(f, "      \"alloc_stacktrace\": null\n");
         fprintf(f, "    }%s\n", (i < error_count - 1) ? "," : "");
     }
     fprintf(f, "  ],\n");
@@ -464,6 +812,7 @@ void vx_report_generate(void)
                                                                              : a->pattern == VX_PATTERN_POOL_CANDIDATE      ? "pool_candidate"
                                                                              : a->pattern == VX_PATTERN_SINGLE_LEAK         ? "single_leak"
                                                                              : a->pattern == VX_PATTERN_HIGH_CHURN          ? "high_churn"
+                                                                             : a->pattern == VX_PATTERN_HEAP_RETENTION      ? "heap_retention"
                                                                                                                             : "unknown";
 
         fprintf(f, "      \"severity\": \"%s\",\n", sev_str);
@@ -537,28 +886,16 @@ void vx_report_generate(void)
             for (uint32_t d = 0; d < stack_entries[i].depth; d++)
             {
                 void *ip = stack_entries[i].frames[d];
-                Dl_info dlinfo;
-                if (dladdr(ip, &dlinfo) && dlinfo.dli_sname)
-                {
-                    char demangled_buf[512];
-                    const char *display_name = dlinfo.dli_sname;
-                    if (vx_demangle(dlinfo.dli_sname, demangled_buf, sizeof(demangled_buf)))
-                    {
-                        display_name = demangled_buf;
-                    }
+                char label[1100];
+                vx_stacktrace_frame_label(ip, label, sizeof(label));
 
-                    size_t esc_name_cap = strlen(display_name) * 6 + 1;
-                    char *esc_name = real_malloc(esc_name_cap);
-                    if (esc_name)
-                    {
-                        escape_json_string(esc_name, esc_name_cap, display_name);
-                        fprintf(f, "\"%s\"", esc_name);
-                        real_free(esc_name);
-                    }
-                    else
-                    {
-                        fprintf(f, "\"%p\"", ip);
-                    }
+                size_t esc_name_cap = strlen(label) * 6 + 1;
+                char *esc_name = real_malloc(esc_name_cap);
+                if (esc_name)
+                {
+                    escape_json_string(esc_name, esc_name_cap, label);
+                    fprintf(f, "\"%s\"", esc_name);
+                    real_free(esc_name);
                 }
                 else
                 {
@@ -618,9 +955,18 @@ void vx_report_generate(void)
     fprintf(f, "  }\n");
 
     fprintf(f, "}\n");
+    if (vx_config.generate_sarif && vx_config.sarif_file[0])
+    {
+        generate_sarif_report(vx_config.sarif_file, leaks, leak_count, errors, error_count);
+    }
+    free_suppressions();
     clear_report_sym_cache();
-    fclose(f);
-    vx_tracker_free_leaks(leaks, leak_count);
+    if (commit_report(f, out_tmp, out_file))
+        fprintf(stderr, "Report saved to: %s\n", out_file);
+    else
+        fprintf(stderr, "Vortex: Failed to write %s\n", out_file);
+    fprintf(stderr, "----------------------------\n\n");
+    vx_tracker_free_leaks(leaks, leak_map_count);
     vx_stacktrace_free_all(stack_entries, stack_count);
 
     if (c_locale != (locale_t)0)

@@ -1,8 +1,4 @@
-/*
- * Smart Analysis Engine
- * Detects memory patterns (Loop Leaks, Growing Containers, etc.)
- * and generates intelligent suggestions for the user.
- */
+/* pattern detection (loop leaks, growing containers, churn, ...) */
 #include "internal.h"
 #include <string.h>
 #include <stdio.h>
@@ -52,6 +48,18 @@ static void add_event(VxTimelineEvent *e)
         event_capacity = new_cap;
     }
     events[event_count++] = *e;
+}
+
+void vx_analyzer_add_custom_event(const char *name)
+{
+    if (!name)
+        return;
+    VxTimelineEvent ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.timestamp_ms = vx_now_ns() / 1000000;
+    strncpy(ev.event_type, "checkpoint", sizeof(ev.event_type) - 1);
+    strncpy(ev.label, name, sizeof(ev.label) - 1);
+    add_event(&ev);
 }
 
 void vx_analyzer_run(void)
@@ -202,7 +210,7 @@ void vx_analyzer_run(void)
                      "%zu allocations of exactly %zu bytes each.",
                      e->alloc_count, e->min_size);
             snprintf(a.suggestion, sizeof(a.suggestion),
-                     "Use a slab/pool allocator for %zu-byte objects to reduce malloc overhead by ~90%%.",
+                     "Use a slab/pool allocator for %zu-byte objects to cut the number of malloc/free calls and the per-block overhead.",
                      e->min_size);
             add_result(&a);
             continue;
@@ -223,6 +231,32 @@ void vx_analyzer_run(void)
         }
     }
     vx_stacktrace_free_all(entries, count);
+
+    /* heap retention */
+    VxHeapStats hs;
+    vx_heap_get_stats(&hs);
+    if (hs.available && hs.arena_at_peak > 0)
+    {
+        double ratio = (double)hs.peak_trapped / (double)hs.arena_at_peak;
+        if (hs.peak_trapped >= (1u << 20) && ratio >= 0.25)
+        {
+            VxAnalysis a;
+            memset(&a, 0, sizeof(a));
+            a.pattern = VX_PATTERN_HEAP_RETENTION;
+            a.severity = (hs.peak_trapped >= (16u << 20) && ratio >= 0.40) ? VX_SEVERITY_WARNING : VX_SEVERITY_INFO;
+            a.total_bytes = hs.peak_trapped;
+            snprintf(a.title, sizeof(a.title), "Heap Fragmentation (free memory trapped in the heap)");
+            snprintf(a.description, sizeof(a.description),
+                     "At t=%.1fs about %.1f MB (%.0f%% of the %.1f MB heap) was free but could not be returned to the OS "
+                     "because live blocks sit above it; %.1f MB was in use. This is an estimate based on mallinfo2().",
+                     hs.peak_time_ms / 1000.0, hs.peak_trapped / 1048576.0, ratio * 100.0,
+                     hs.arena_at_peak / 1048576.0, hs.in_use_at_peak / 1048576.0);
+            snprintf(a.suggestion, sizeof(a.suggestion),
+                     "Group allocations with similar lifetimes, reuse buffers or use pools/arenas for short-lived objects, "
+                     "and try MALLOC_ARENA_MAX=2, a lower MALLOC_TRIM_THRESHOLD_ or malloc_trim(0) at idle points.");
+            add_result(&a);
+        }
+    }
 }
 
 void vx_analyzer_get_results(VxAnalysis **out, size_t *out_count)

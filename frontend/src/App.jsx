@@ -139,9 +139,42 @@ function App() {
             placeholder="vortex_report.json"
           />
           <button className="btn-view" onClick={loadReport} style={{ background: '#333' }}>Reload</button>
+          <a
+            href={`/${reportFile}`}
+            download={reportFile}
+            className="btn-view"
+            style={{ background: '#2575fc', textDecoration: 'none', display: 'inline-flex', alignItems: 'center' }}
+            title="Download JSON Report"
+          >
+            Export JSON
+          </a>
+          <a
+            href="/vortex_report.sarif"
+            download="vortex_report.sarif"
+            className="btn-view"
+            style={{ background: '#20bf6b', textDecoration: 'none', display: 'inline-flex', alignItems: 'center' }}
+            title="Download OASIS SARIF v2.1.0 report for GitHub Code Scanning / IDEs"
+          >
+            SARIF
+          </a>
           <button className="btn-view" onClick={() => setData(null)}>Clear</button>
         </div>
       </div>
+
+      {data.summary?.crash && (
+        <div className="glass-card" style={{ borderLeft: '4px solid #ff4757' }}>
+          <h2 style={{ color: '#ff4757', marginTop: 0 }}>
+            The program crashed: {data.summary.crash.name} at address {data.summary.crash.address}
+          </h2>
+          <p style={{ color: '#a9b7c6' }}>
+            {data.summary.crash.live_blocks.toLocaleString()} blocks ({formatBytes(data.summary.crash.live_bytes)}) were still
+            allocated at that point; they are not counted as leaks. Report written on a best-effort basis.
+          </p>
+          {data.summary.crash.stacktrace && (
+            <div className="stack-block">{data.summary.crash.stacktrace}</div>
+          )}
+        </div>
+      )}
 
       { }
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(5, 1fr)', gap: '20px', marginBottom: '30px' }}>
@@ -171,6 +204,16 @@ function App() {
           <p style={{ color: '#a9b7c6', margin: 0, fontSize: '0.9em' }}>Disk I/O swap</p>
         </div>
       </div>
+
+      {data.summary?.heap?.available && data.summary.heap.peak_trapped_free_bytes > 0 && (
+        <p style={{ color: '#a9b7c6', margin: '-10px 0 25px 4px', fontSize: '0.9em' }}>
+          Heap: at most {formatBytes(data.summary.heap.peak_trapped_free_bytes)} free but trapped below live blocks
+          ({Math.round((data.summary.heap.trapped_ratio_at_peak || 0) * 100)}% of the heap at that moment).
+          {data.summary.guard?.rate > 0 && (
+            <> Guard pages: {data.summary.guard.guarded_allocations.toLocaleString()} allocations guarded, {data.summary.guard.faults} faults caught.</>
+          )}
+        </p>
+      )}
 
       { }
       <AnalysisPanel analysis={data.analysis} />
@@ -208,12 +251,19 @@ function App() {
         <div className="glass-card">
           <h2 style={{ color: '#ff4757', marginTop: 0 }}>Errors</h2>
           <InteractiveTable
-            rowKey="address" data={data.errors}
+            rowKey="address"
+            data={data.errors.map(e => ({
+              ...e,
+              // older reports only have one stack; hide it when it just repeats the allocation stack
+              stacktrace: e.stacktrace && e.stacktrace === e.alloc_stacktrace ? null : e.stacktrace,
+            }))}
             columns={[
               { key: 'type', label: 'Type', render: v => <span style={{ color: '#ff4757' }}>{v}</span> },
               { key: 'address', label: 'Address' },
               { key: 'size', label: 'Size', render: v => formatBytes(v) },
-              { key: 'stacktrace', label: 'Stack Trace', sortable: false }
+              { key: 'alloc_stacktrace', label: 'Allocated at', sortable: false, emptyLabel: 'not sampled' },
+              { key: 'free_stacktrace', label: 'Freed at', sortable: false, emptyLabel: '-' },
+              { key: 'stacktrace', label: 'Detected / accessed at', sortable: false, emptyLabel: 'at exit' }
             ]}
           />
         </div>

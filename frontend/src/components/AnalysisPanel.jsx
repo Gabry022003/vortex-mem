@@ -29,8 +29,8 @@ function AnalysisPanel({ analysis }) {
                 <h3 className="analysis-title" style={{ color }}>{item.title}</h3>
                 <div style={{ flex: 1 }} />
                 <div className="badge">
-                  <span>{item.alloc_count} allocs</span>
-                  {item.total_bytes && <span>• {formatBytes(item.total_bytes)}</span>}
+                  {item.alloc_count > 0 && <span>{item.alloc_count} allocs</span>}
+                  {item.total_bytes > 0 && <span>{item.alloc_count > 0 ? '• ' : ''}{formatBytes(item.total_bytes)}</span>}
                 </div>
               </div>
               <p style={{ margin: '0 0 10px 0', color: '#f8f9fa', fontSize: '0.95em' }}>

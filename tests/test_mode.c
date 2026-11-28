@@ -1,8 +1,4 @@
-/*
- * Mode Test Suite
- * A comprehensive test program that intentionally triggers various memory errors
- * (Leaks, Double Free, Buffer Overflow, Use-After-Free) to test Vortex's Heavy Mode.
- */
+/* heavy mode errors */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

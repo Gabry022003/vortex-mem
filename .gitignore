@@ -28,3 +28,6 @@ frontend/dist/
 release/
 *.tar.gz
 *.zip
+
+# Local security review output (sensitive, never publish)
+security-reports/

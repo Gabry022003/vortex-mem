@@ -105,13 +105,13 @@ export default function InteractiveTable({ columns, data, rowKey }) {
                 <tr key={id}>
                   {columns.map(col => (
                     <td key={col.key}>
-                      {col.key === 'stacktrace' ? (
-                        row.stacktrace ? (
+                      {col.key.endsWith('stacktrace') ? (
+                        row[col.key] ? (
                           <>
-                            <button className="btn-view" onClick={() => toggleStack(id)}>Toggle Trace</button>
-                            {openStacks[id] && <div className="stack-block">{row.stacktrace}</div>}
+                            <button className="btn-view" onClick={() => toggleStack(`${id}:${col.key}`)}>Toggle Trace</button>
+                            {openStacks[`${id}:${col.key}`] && <div className="stack-block">{row[col.key]}</div>}
                           </>
-                        ) : 'No stack trace'
+                        ) : (col.emptyLabel || 'No stack trace')
                       ) : (
                         col.render ? col.render(row[col.key], row) : row[col.key]
                       )}

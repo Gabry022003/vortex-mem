@@ -6,17 +6,30 @@ on:
   pull_request:
     branches: [ "main" ]
 
+permissions:
+  contents: read
+
 jobs:
   build-and-test-c:
-    name: Build & Test (C Backend)
-    runs-on: ubuntu-latest
+    name: Build & Test (C Backend, ${{ matrix.arch }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            arch: x86_64
+          - os: ubuntu-24.04-arm
+            arch: aarch64
 
     steps:
     - name: Checkout Repository
-      uses: actions/checkout@v4
+      uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
     - name: Install Dependencies
-      run: sudo apt-get update && sudo apt-get install -y gcc g++ make
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y gcc g++ make binutils
 
     - name: Compile Backend
       run: make all
@@ -24,23 +37,44 @@ jobs:
     - name: Run Test Suite
       run: make test
 
+    - name: Run Overhead Benchmark
+      if: matrix.arch == 'x86_64'
+      run: |
+        chmod +x tests/*.sh vortex install.sh
+        make bench
+
+    - name: Test Installation & Global Binary
+      run: |
+        sudo make install
+        vortex --version
+        sudo make uninstall
+
   build-frontend:
-    name: Build (React Frontend)
+    name: Build & Verify (React Frontend)
     runs-on: ubuntu-latest
 
     steps:
     - name: Checkout Repository
-      uses: actions/checkout@v4
+      uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
     - name: Setup Node.js
-      uses: actions/setup-node@v4
+      uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
       with:
-        node-version: 18
+        node-version: 20
 
     - name: Install Frontend Dependencies
       working-directory: ./frontend
-      run: npm install
+      run: npm ci --ignore-scripts --no-audit --no-fund
 
-    - name: Build Frontend
+    - name: Audit Frontend Dependencies
+      working-directory: ./frontend
+      run: npm audit --audit-level=high
+
+    - name: Build Frontend Production Bundle
       working-directory: ./frontend
       run: npm run build
+
+    - name: Verify Distribution Artifacts
+      run: |
+        test -f frontend/dist/index.html || { echo "Frontend build failed: index.html missing"; exit 1; }
+        echo "Frontend build successfully verified."

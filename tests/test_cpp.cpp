@@ -1,6 +1,8 @@
 #include <iostream>
 #include <new>
 #include <cstdint>
+#include <cstdlib>
+#include <string>
 
 struct alignas(64) OverAlignedStruct
 {
@@ -48,8 +50,36 @@ void test_intentional_cpp_leak()
     (void)leak;
 }
 
-int main()
+/* expect 3 mismatched frees */
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wpragmas"
+#pragma GCC diagnostic ignored "-Wmismatched-new-delete"
+#pragma GCC diagnostic ignored "-Wmismatched-dealloc"
+#pragma GCC diagnostic ignored "-Wfree-nonheap-object"
+__attribute__((noinline)) static void test_mismatches()
 {
+    /* asm: keep gcc from eliding the allocations */
+    int *a = new int(1);
+    asm volatile("" : : "r"(a) : "memory");
+    std::free(a); /* new + free */
+
+    char *b = new char[16];
+    asm volatile("" : : "r"(b) : "memory");
+    delete b; /* new[] + delete */
+
+    int *c = static_cast<int *>(std::malloc(sizeof(int)));
+    asm volatile("" : : "r"(c) : "memory");
+    delete c; /* malloc + delete */
+}
+#pragma GCC diagnostic pop
+
+int main(int argc, char **argv)
+{
+    if (argc > 1 && std::string(argv[1]) == "mismatch")
+    {
+        test_mismatches();
+        return 0;
+    }
     std::cout << "Running C++ Allocator Tests..." << std::endl;
     test_basic_new_delete();
     test_nothrow_new();

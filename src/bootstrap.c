@@ -1,8 +1,4 @@
-/*
- * Internal Bump Allocator
- * Used during initialization (e.g. dlsym) and internally by the profiler
- * to avoid infinite recursion when allocating tracking structures.
- */
+/* bump allocator for dlsym time and allocations made inside the hooks */
 #include "internal.h"
 #include <string.h>
 #include <sys/mman.h>
@@ -108,9 +104,60 @@ void *vx_boot_calloc(size_t nmemb, size_t size)
     return ptr;
 }
 
+/* header goes right before the aligned pointer so vx_boot_ptr_size() works */
+void *vx_boot_memalign(size_t alignment, size_t size)
+{
+    if (alignment <= 16)
+        return vx_boot_alloc(size);
+    if ((alignment & (alignment - 1)) != 0 || size > SIZE_MAX - alignment - sizeof(VxBootHeader))
+        return NULL;
+    char *raw = vx_boot_alloc(size + alignment + sizeof(VxBootHeader));
+    if (!raw)
+        return NULL;
+    uintptr_t p = ((uintptr_t)raw + sizeof(VxBootHeader) + alignment - 1) & ~(uintptr_t)(alignment - 1);
+    VxBootHeader *hdr = (VxBootHeader *)p - 1;
+    hdr->size = size;
+    hdr->magic = VX_BOOT_MAGIC;
+    return (void *)p;
+}
+
+/* non-boot pointers: size unknown, fail with NULL */
+void *vx_boot_realloc(void *ptr, size_t size)
+{
+    if (!ptr)
+        return vx_boot_alloc(size);
+    if (!vx_is_boot_ptr(ptr))
+        return NULL;
+    size_t old = vx_boot_ptr_size(ptr);
+    void *np = vx_boot_alloc(size ? size : 1);
+    if (np)
+        memcpy(np, ptr, old < size ? old : size);
+    return np;
+}
+
 void vx_boot_free(void *ptr)
 {
     (void)ptr;
+}
+
+void vx_boot_cleanup(void)
+{
+    pthread_mutex_lock(&vx_boot_lock);
+    for (size_t i = 0; i < vx_boot_mmap_count; i++)
+    {
+        if (vx_boot_mmaps[i].ptr)
+        {
+            VxBootHeader *hdr = (VxBootHeader *)vx_boot_mmaps[i].ptr - 1;
+            size_t total_req = sizeof(VxBootHeader) + vx_boot_mmaps[i].size;
+            munmap(hdr, total_req);
+            vx_boot_mmaps[i].ptr = NULL;
+        }
+    }
+    vx_boot_mmap_count = 0;
+    vx_boot_offset = 0;
+    atomic_store_explicit(&vx_boot_mmap_lo, UINTPTR_MAX, __ATOMIC_RELAXED);
+    atomic_store_explicit(&vx_boot_mmap_hi, 0, __ATOMIC_RELAXED);
+    pthread_mutex_unlock(&vx_boot_lock);
 }
 
 bool vx_is_boot_ptr(void *ptr)

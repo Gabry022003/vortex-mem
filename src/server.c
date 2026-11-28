@@ -1,11 +1,11 @@
-/*
- * Standalone C Web Server
- * Handles HTTP connections to serve the React dashboard, listens for UDP telemetry,
- * and routes real-time data to connected browsers via Server-Sent Events (SSE).
- */
+/* dashboard HTTP server + UDP telemetry -> SSE */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <unistd.h>
 #include <pthread.h>
 #include <sys/socket.h>
@@ -14,13 +14,18 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <stdbool.h>
+#include <stdatomic.h>
 #include <errno.h>
 #include <ctype.h>
+#include <signal.h>
 
 #define DEFAULT_HTTP_PORT 8000
 #define DEFAULT_UDP_PORT 8001
 #define MAX_CLIENTS 128
+#define MAX_ACTIVE_CLIENTS 64
 #define BUFFER_SIZE 8192
+
+static _Atomic int active_clients = 0;
 
 static int http_port = DEFAULT_HTTP_PORT;
 static int udp_port = DEFAULT_UDP_PORT;
@@ -32,6 +37,40 @@ static char dist_dir[512] = "./frontend/dist";
 
 static int udp_sock = -1;
 
+/* no CORS by default (VORTEX_CORS_ORIGIN to allow one origin); Host must be local unless
+ * --bind-all (DNS rebinding) */
+static char cors_header[300] = "";
+static bool check_host = true;
+
+static bool host_allowed(const char *req)
+{
+    if (!check_host)
+        return true;
+    const char *h = strcasestr(req, "\r\nhost:");
+    if (!h)
+        return false;
+    h += 7;
+    while (*h == ' ' || *h == '\t')
+        h++;
+    char host[128];
+    size_t i = 0;
+    while (h[i] && h[i] != '\r' && h[i] != '\n' && i < sizeof(host) - 1)
+    {
+        host[i] = h[i];
+        i++;
+    }
+    host[i] = '\0';
+    while (i > 0 && (host[i - 1] == ' ' || host[i - 1] == '\t'))
+        host[--i] = '\0';
+
+    if (strncmp(host, "[::1]", 5) == 0)
+        return host[5] == '\0' || host[5] == ':';
+    char *colon = strrchr(host, ':');
+    if (colon)
+        *colon = '\0';
+    return strcasecmp(host, "localhost") == 0 || strcmp(host, "127.0.0.1") == 0;
+}
+
 static void url_decode(char *dst, const char *src, size_t dst_len)
 {
     char a, b;
@@ -40,7 +79,7 @@ static void url_decode(char *dst, const char *src, size_t dst_len)
     {
         if ((*src == '%') &&
             ((a = src[1]) && (b = src[2])) &&
-            (isxdigit(a) && isxdigit(b)))
+            (isxdigit((unsigned char)a) && isxdigit((unsigned char)b)))
         {
             if (a >= 'a' && a <= 'f')
                 a -= 'a' - 'A';
@@ -184,9 +223,14 @@ static void *event_loop(void *arg)
         if (FD_ISSET(udp_sock, &readfds))
         {
             ssize_t len = recv(udp_sock, buffer, sizeof(buffer) - 1, 0);
-            if (len > 0)
+            if (len > 0 && buffer[0] == '{')
             {
                 buffer[len] = '\0';
+                for (ssize_t k = 0; k < len; k++)
+                {
+                    if (buffer[k] == '\n' || buffer[k] == '\r')
+                        buffer[k] = ' ';
+                }
                 snprintf(sse_msg, sizeof(sse_msg), "data: %s\n\n", buffer);
                 size_t msg_len = strlen(sse_msg);
 
@@ -243,6 +287,8 @@ static const char *get_mime_type(const char *path)
             return "application/javascript";
         if (strcmp(dot, ".json") == 0)
             return "application/json";
+        if (strcmp(dot, ".sarif") == 0)
+            return "application/sarif+json";
         if (strcmp(dot, ".ico") == 0)
             return "image/x-icon";
         if (strcmp(dot, ".svg") == 0)
@@ -262,10 +308,11 @@ static void serve_file(int client_fd, const char *raw_req_path)
 
     char filepath[2048];
 
-    if (req_path[0] != '/' || strstr(req_path, "..") || strchr(req_path, '\\'))
+    /* %00 would truncate the path */
+    if (req_path[0] != '/' || strstr(req_path, "..") || strchr(req_path, '\\') || strstr(raw_req_path, "%00"))
     {
         const char *forbidden = "HTTP/1.1 403 Forbidden\r\nContent-Length: 9\r\n\r\nForbidden";
-        send(client_fd, forbidden, strlen(forbidden), 0);
+        send(client_fd, forbidden, strlen(forbidden), MSG_NOSIGNAL);
         close(client_fd);
         return;
     }
@@ -276,7 +323,7 @@ static void serve_file(int client_fd, const char *raw_req_path)
         target_path = "/index.html";
     }
 
-    if (strstr(target_path, ".json"))
+    if (strstr(target_path, ".json") || strstr(target_path, ".sarif"))
     {
         char clean_path[256];
         strncpy(clean_path, target_path + 1, sizeof(clean_path) - 1);
@@ -285,12 +332,22 @@ static void serve_file(int client_fd, const char *raw_req_path)
         if (q)
             *q = '\0';
 
-        if (strcmp(clean_path, "vortex_report.json") != 0 &&
-            strncmp(clean_path, "vortex_report_", 14) != 0 &&
-            strncmp(clean_path, "test_report", 11) != 0)
+        /* report files in cwd only */
+        int allowed = 0;
+        size_t cl = strlen(clean_path);
+        bool good_ext = (cl > 5 && strcmp(clean_path + cl - 5, ".json") == 0) ||
+                        (cl > 6 && strcmp(clean_path + cl - 6, ".sarif") == 0);
+        if (good_ext && !strchr(clean_path, '/') &&
+            (strncmp(clean_path, "vortex_report", 13) == 0 ||
+             strncmp(clean_path, "test_report", 11) == 0))
+        {
+            allowed = 1;
+        }
+
+        if (!allowed)
         {
             const char *forbidden = "HTTP/1.1 403 Forbidden\r\nContent-Length: 9\r\n\r\nForbidden";
-            send(client_fd, forbidden, strlen(forbidden), 0);
+            send(client_fd, forbidden, strlen(forbidden), MSG_NOSIGNAL);
             close(client_fd);
             return;
         }
@@ -306,7 +363,7 @@ static void serve_file(int client_fd, const char *raw_req_path)
     }
 
     int file_fd = open(filepath, O_RDONLY);
-    if (file_fd < 0 && strstr(target_path, ".json"))
+    if (file_fd < 0 && (strstr(target_path, ".json") || strstr(target_path, ".sarif")))
     {
         snprintf(filepath, sizeof(filepath), "%s%s", dist_dir, target_path);
         char *q = strchr(filepath, '?');
@@ -316,7 +373,7 @@ static void serve_file(int client_fd, const char *raw_req_path)
     }
     if (file_fd < 0)
     {
-        if (!strstr(req_path, ".json") && !strstr(req_path, ".css") && !strstr(req_path, ".js"))
+        if (!strstr(req_path, ".json") && !strstr(req_path, ".sarif") && !strstr(req_path, ".css") && !strstr(req_path, ".js"))
         {
             snprintf(filepath, sizeof(filepath), "%s/index.html", dist_dir);
             file_fd = open(filepath, O_RDONLY);
@@ -326,7 +383,7 @@ static void serve_file(int client_fd, const char *raw_req_path)
     if (file_fd < 0)
     {
         const char *not_found = "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\n\r\nNot Found";
-        send(client_fd, not_found, strlen(not_found), 0);
+        send(client_fd, not_found, strlen(not_found), MSG_NOSIGNAL);
         close(client_fd);
         return;
     }
@@ -338,22 +395,28 @@ static void serve_file(int client_fd, const char *raw_req_path)
     {
         close(file_fd);
         const char *forbidden = "HTTP/1.1 403 Forbidden\r\nContent-Length: 9\r\n\r\nForbidden";
-        send(client_fd, forbidden, strlen(forbidden), 0);
+        send(client_fd, forbidden, strlen(forbidden), MSG_NOSIGNAL);
         close(client_fd);
         return;
     }
 
-    char header[512];
+    char header[1024];
     snprintf(header, sizeof(header),
              "HTTP/1.1 200 OK\r\n"
              "Content-Type: %s\r\n"
              "Content-Length: %ld\r\n"
              "Connection: close\r\n"
-             "Access-Control-Allow-Origin: *\r\n"
+             "X-Content-Type-Options: nosniff\r\n"
+             "Content-Security-Policy: default-src 'self'; script-src 'self'; connect-src 'self'; "
+             "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; "
+             "img-src 'self' data: blob:; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\n"
+             "X-Frame-Options: DENY\r\n"
+             "Referrer-Policy: no-referrer\r\n"
+             "%s"
              "Cache-Control: no-cache\r\n\r\n",
-             get_mime_type(filepath), (long)st.st_size);
+             get_mime_type(filepath), (long)st.st_size, cors_header);
 
-    send(client_fd, header, strlen(header), 0);
+    send(client_fd, header, strlen(header), MSG_NOSIGNAL);
 
     char buf[BUFFER_SIZE];
     ssize_t bytes_read;
@@ -376,6 +439,7 @@ static void *handle_client(void *arg)
     if (bytes <= 0)
     {
         close(client_fd);
+        atomic_fetch_sub(&active_clients, 1);
         return NULL;
     }
     buffer[bytes] = '\0';
@@ -384,24 +448,39 @@ static void *handle_client(void *arg)
     if (sscanf(buffer, "%15s %1023s %15s", method, path, protocol) != 3)
     {
         close(client_fd);
+        atomic_fetch_sub(&active_clients, 1);
         return NULL;
     }
 
     if (strcmp(method, "GET") != 0)
     {
+        const char *na = "HTTP/1.1 405 Method Not Allowed\r\nAllow: GET\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        send(client_fd, na, strlen(na), MSG_NOSIGNAL);
         close(client_fd);
+        atomic_fetch_sub(&active_clients, 1);
+        return NULL;
+    }
+
+    if (!host_allowed(buffer))
+    {
+        const char *bad = "HTTP/1.1 400 Bad Request\r\nContent-Length: 11\r\nConnection: close\r\n\r\nBad Request";
+        send(client_fd, bad, strlen(bad), MSG_NOSIGNAL);
+        close(client_fd);
+        atomic_fetch_sub(&active_clients, 1);
         return NULL;
     }
 
     if (strcmp(path, "/live") == 0)
     {
-        const char *sse_header =
-            "HTTP/1.1 200 OK\r\n"
-            "Content-Type: text/event-stream\r\n"
-            "Cache-Control: no-cache\r\n"
-            "Connection: keep-alive\r\n"
-            "Access-Control-Allow-Origin: *\r\n\r\n";
-        send(client_fd, sse_header, strlen(sse_header), 0);
+        char sse_header[512];
+        snprintf(sse_header, sizeof(sse_header),
+                 "HTTP/1.1 200 OK\r\n"
+                 "Content-Type: text/event-stream\r\n"
+                 "Cache-Control: no-cache\r\n"
+                 "Connection: keep-alive\r\n"
+                 "%s\r\n",
+                 cors_header);
+        send(client_fd, sse_header, strlen(sse_header), MSG_NOSIGNAL);
 
         int flags = fcntl(client_fd, F_GETFL, 0);
         fcntl(client_fd, F_SETFL, flags | O_NONBLOCK);
@@ -422,7 +501,7 @@ static void *handle_client(void *arg)
         broadcast_sse("{\"action\": \"reload\"}");
 
         const char *resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK";
-        send(client_fd, resp, strlen(resp), 0);
+        send(client_fd, resp, strlen(resp), MSG_NOSIGNAL);
         close(client_fd);
     }
     else
@@ -430,11 +509,14 @@ static void *handle_client(void *arg)
         serve_file(client_fd, path);
     }
 
+    atomic_fetch_sub(&active_clients, 1);
     return NULL;
 }
 
 int main(int argc, char *argv[])
 {
+    signal(SIGPIPE, SIG_IGN);
+
     if (argc < 2)
     {
         fprintf(stderr, "Usage: %s <dist_dir> [--port <http_port>] [--udp-port <udp_port>]\n", argv[0]);
@@ -473,6 +555,11 @@ int main(int argc, char *argv[])
             dist_dir[sizeof(dist_dir) - 1] = '\0';
         }
     }
+
+    check_host = !bind_all;
+    const char *cors_env = getenv("VORTEX_CORS_ORIGIN");
+    if (cors_env && *cors_env && !strpbrk(cors_env, "\r\n"))
+        snprintf(cors_header, sizeof(cors_header), "Access-Control-Allow-Origin: %s\r\n", cors_env);
 
     if (http_port <= 0 || http_port > 65535)
         http_port = DEFAULT_HTTP_PORT;
@@ -521,10 +608,21 @@ int main(int argc, char *argv[])
         int client_fd = accept(server_fd, NULL, NULL);
         if (client_fd >= 0)
         {
+            if (atomic_load(&active_clients) >= MAX_ACTIVE_CLIENTS)
+            {
+                const char *busy = "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 1\r\nContent-Length: 19\r\nConnection: close\r\n\r\nService Unavailable";
+                send(client_fd, busy, strlen(busy), MSG_NOSIGNAL);
+                close(client_fd);
+                continue;
+            }
             fcntl(client_fd, F_SETFD, FD_CLOEXEC);
+            struct timeval rcv_to = {5, 0};
+            setsockopt(client_fd, SOL_SOCKET, SO_RCVTIMEO, &rcv_to, sizeof(rcv_to));
             pthread_t tid;
+            atomic_fetch_add(&active_clients, 1);
             if (pthread_create(&tid, NULL, handle_client, (void *)(intptr_t)client_fd) != 0)
             {
+                atomic_fetch_sub(&active_clients, 1);
                 close(client_fd);
             }
             else

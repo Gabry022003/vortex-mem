@@ -1,8 +1,4 @@
-/*
- * Leak Test
- * A simple test program that intentionally leaks memory to verify that Vortex
- * correctly identifies and reports un-freed allocations.
- */
+/* leak, double free, overflow, underflow, UAF (run with --heavy) */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
