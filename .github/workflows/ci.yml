@@ -11,14 +11,18 @@ permissions:
 
 jobs:
   build-and-test-c:
-    name: Build & Test (C Backend, ${{ matrix.arch }})
+    name: Build & Test (C Backend, ${{ matrix.arch }}, ${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          # oldest and newest supported glibc
+          - os: ubuntu-24.04
             arch: x86_64
+          - os: ubuntu-26.04
+            arch: x86_64
+            bench: true
           - os: ubuntu-24.04-arm
             arch: aarch64
 
@@ -38,7 +42,7 @@ jobs:
       run: make test
 
     - name: Run Overhead Benchmark
-      if: matrix.arch == 'x86_64'
+      if: matrix.bench
       run: |
         chmod +x tests/*.sh vortex install.sh
         make bench

@@ -104,6 +104,19 @@ void vx_sig_init(void)
     }
 }
 
+/* sig is blocked while its handler runs: unblock it, or raise() only marks it
+ * pending and the process ends with _exit() instead of the signal */
+static void reraise_default(int sig)
+{
+    signal(sig, SIG_DFL);
+    sigset_t one;
+    sigemptyset(&one);
+    sigaddset(&one, sig);
+    sigprocmask(SIG_UNBLOCK, &one, NULL);
+    raise(sig);
+    _exit(128 + sig);
+}
+
 static void sig_handler(int sig)
 {
     if (vx_in_sig_handler)
@@ -146,9 +159,7 @@ static void sig_handler(int sig)
         ssize_t wr = write(STDERR_FILENO, term_msg, sizeof(term_msg) - 1);
         (void)wr;
     }
-    signal(sig, SIG_DFL);
-    raise(sig);
-    _exit(128 + sig);
+    reraise_default(sig);
 }
 
 /* fatal signals: save pc/stack here, the telemetry thread writes the report (best effort) */
@@ -201,11 +212,7 @@ static void crash_handler(int sig, siginfo_t *si, void *uctx)
         return;
 
     if (vx_in_sig_handler)
-    {
-        signal(sig, SIG_DFL);
-        raise(sig);
-        _exit(128 + sig);
-    }
+        reraise_default(sig);
     vx_in_sig_handler = 1;
     atomic_store(&vx_config.track_allocs, false);
     vx_enter_emergency_mode();
@@ -255,9 +262,7 @@ static void crash_handler(int sig, siginfo_t *si, void *uctx)
         if (write(vx_sig_pipe[1], &sg, sizeof(sg)) == (ssize_t)sizeof(sg))
             wait_for_report(10000);
     }
-    signal(sig, SIG_DFL);
-    raise(sig);
-    _exit(128 + sig);
+    reraise_default(sig);
 }
 
 uint64_t vx_now_ns(void)

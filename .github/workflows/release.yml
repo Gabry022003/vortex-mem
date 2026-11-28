@@ -15,7 +15,9 @@ jobs:
     strategy:
       matrix:
         include:
-          - os: ubuntu-latest
+          # build on the oldest supported glibc: binaries built on a newer one
+          # do not start on older distributions
+          - os: ubuntu-24.04
             arch: x86_64
           - os: ubuntu-24.04-arm
             arch: aarch64

@@ -82,6 +82,35 @@ void vx_heap_get_stats(VxHeapStats *out)
 static atomic_bool telemetry_stop = false;
 static atomic_bool telemetry_running = false;
 
+/* mallinfo2() waits for the arena lock. A thread that crashes inside malloc/free
+ * never releases it, so sampling runs on its own thread: if it blocks there, the
+ * telemetry thread is still free to write the crash report. */
+static pthread_t heap_thread;
+static atomic_bool heap_thread_running = false;
+
+static void *heap_sampler_thread(void *arg)
+{
+    (void)arg;
+    vx_in_hook = true;
+    uint64_t interval_ms = 250;
+    const struct timespec tick = {0, 10 * 1000 * 1000};
+
+    while (!atomic_load(&telemetry_stop))
+    {
+        /* back off on huge heaps (~2% budget) */
+        uint64_t t0 = vx_now_ns();
+        vx_heap_sample();
+        uint64_t dt_ms = (vx_now_ns() - t0) / 1000000;
+        if (dt_ms * 50 > interval_ms)
+            interval_ms = dt_ms * 50;
+
+        uint64_t next_ms = vx_now_ns() / 1000000 + interval_ms;
+        while (!atomic_load(&telemetry_stop) && vx_now_ns() / 1000000 < next_ms)
+            nanosleep(&tick, NULL);
+    }
+    return NULL;
+}
+
 static void *telemetry_worker_thread(void *arg)
 {
     (void)arg;
@@ -89,8 +118,6 @@ static void *telemetry_worker_thread(void *arg)
     char buf[128];
     uint64_t last_timeline_ms = 0;
     static uint64_t start_ms = 0;
-    uint64_t next_heap_ms = 0;
-    uint64_t heap_interval_ms = 250;
 
     while (!atomic_load(&telemetry_stop))
     {
@@ -137,17 +164,6 @@ static void *telemetry_worker_thread(void *arg)
                 sendto(telemetry_fd, buf, strlen(buf), 0,
                        (struct sockaddr *)&telemetry_addr, sizeof(telemetry_addr));
             }
-        }
-
-        if (now_ms >= next_heap_ms)
-        {
-            /* back off on huge heaps (~2% budget) */
-            uint64_t t0 = vx_now_ns();
-            vx_heap_sample();
-            uint64_t dt_ms = (vx_now_ns() - t0) / 1000000;
-            if (dt_ms * 50 > heap_interval_ms)
-                heap_interval_ms = dt_ms * 50;
-            next_heap_ms = now_ms + heap_interval_ms;
         }
 
         if (atomic_load(&telemetry_stop))
@@ -217,6 +233,8 @@ void vx_telemetry_init(void)
     pthread_sigmask(SIG_BLOCK, &block, &old);
     if (pthread_create(&telemetry_thread, NULL, telemetry_worker_thread, NULL) != 0)
         atomic_store(&telemetry_running, false);
+    else if (pthread_create(&heap_thread, NULL, heap_sampler_thread, NULL) == 0)
+        atomic_store(&heap_thread_running, true);
     pthread_sigmask(SIG_SETMASK, &old, NULL);
 }
 
@@ -229,6 +247,13 @@ void vx_telemetry_cleanup(void)
     if (!pthread_equal(pthread_self(), telemetry_thread))
     {
         pthread_join(telemetry_thread, NULL);
+    }
+    if (atomic_load(&heap_thread_running))
+    {
+        /* after a crash the sampler may wait forever for an arena lock */
+        if (!vx_emergency)
+            pthread_join(heap_thread, NULL);
+        atomic_store(&heap_thread_running, false);
     }
     atomic_store(&telemetry_running, false);
 
@@ -1059,6 +1084,7 @@ void vx_tracker_atfork_child(void)
         telemetry_fd = -1;
     }
     atomic_store(&telemetry_running, false);
+    atomic_store(&heap_thread_running, false);
     atomic_store(&telemetry_stop, false);
     vx_telemetry_init();
 }
