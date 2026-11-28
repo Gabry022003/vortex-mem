@@ -230,6 +230,12 @@ void vx_telemetry_init(void)
     sigdelset(&block, SIGTRAP);
     sigdelset(&block, SIGSYS);
     sigdelset(&block, SIGABRT);
+
+    /* first sample on this thread: mallinfo2() initializes malloc when nothing has
+     * allocated yet, and doing that on the sampler thread races with the program's
+     * first malloc() (crash inside mallinfo2 on glibc 2.39) */
+    vx_heap_sample();
+
     pthread_sigmask(SIG_BLOCK, &block, &old);
     if (pthread_create(&telemetry_thread, NULL, telemetry_worker_thread, NULL) != 0)
         atomic_store(&telemetry_running, false);
